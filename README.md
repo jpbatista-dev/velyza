@@ -2,71 +2,80 @@
 
 > Aplicação desktop para ingestão inteligente de dados de vendas, análise de desempenho e controle de estoque — desenvolvida para vendedores que operam em múltiplos marketplaces.
 
-![Versão](https://img.shields.io/badge/versão-0.1.0-blue)
-![Plataforma](https://img.shields.io/badge/plataforma-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
-![Stack](https://img.shields.io/badge/stack-Tauri%20%7C%20Vue%203%20%7C%20TypeScript%20%7C%20Python-green)
-![Licença](https://img.shields.io/badge/licença-privado-red)
-
 ---
 
 ## O que é o Velyza?
 
-O Velyza é uma aplicação desktop multiplataforma desenvolvida para vendedores de e-commerce que atuam em múltiplos canais (Mercado Livre, Shopee, Shopify, entre outros) e precisam de uma ferramenta única e confiável para:
+O Velyza é uma aplicação desktop multiplataforma para vendedores de e-commerce que atuam em múltiplos canais (Mercado Livre, Shopee, Shopify, entre outros) e precisam de uma ferramenta única para:
 
 - **Importar** relatórios de vendas de diferentes marketplaces (XLS/XLSX/CSV) sem formatação manual
-- **Deduplicar** dados de forma inteligente com versionamento baseado em hash — o mesmo arquivo importado duas vezes nunca gera registros duplicados
+- **Deduplicar** dados com versionamento baseado em hash — o mesmo arquivo importado duas vezes nunca gera duplicatas
 - **Controlar estoque** em tempo real, com estoque físico, reservado e disponível por SKU
-- **Analisar** receita e desempenho de vendas via dashboards com agregados mensais por canal
-- **Prever** tendências futuras com o motor de analytics integrado
+- **Analisar** receita e desempenho via dashboards com agregados mensais por canal
+- **Prever** tendências com o motor de analytics integrado
 - **Sincronizar** templates e configurações entre instalações via Supabase
 
-O app roda inteiramente na máquina do usuário. Não há dependência de nuvem obrigatória — todos os dados são armazenados localmente em SQLite.
+O app roda inteiramente na máquina do usuário. Todos os dados são armazenados localmente em SQLite.
 
 ---
 
 ## Arquitetura
-
-\`\`\`
 velyza/
-├── src/                    # Frontend Vue 3 + TypeScript
+
+├── src/                        # Frontend Vue 3 + TypeScript
+
 │   ├── components/
+
 │   │   └── views/
-│   │       └── PredictionsView.vue   # Dashboard de previsões e analytics
+
+│   │       └── PredictionsView.vue
+
 │   └── composables/
-│       └── useTheme.ts               # Sistema de temas (claro/escuro)
-│
-├── src-tauri/              # Shell Rust/Tauri — integração nativa com o SO
+
+│       └── useTheme.ts
+
+├── src-tauri/                  # Shell Rust/Tauri
+
 │   └── binaries/
-│       └── velyza-core-*   # Core Python compilado (binário embutido)
-│
-├── app_data/               # Dados em tempo de execução (criado automaticamente)
+
+│       └── velyza-core-*       # Core Python compilado
+
+├── app_data/                   # Dados em tempo de execução
+
 │   ├── core/src/
-│   │   ├── db.py           # Inicialização e gerenciamento do SQLite
-│   │   ├── worker.py       # Watcher de arquivos e handler de ingestão
-│   │   └── analytics.py    # Motor de analytics (métricas do dashboard)
-│   └── raw/                # Arquivos importados (armazenados por hash)
-│
-├── api.py                  # Ponto de entrada Python — chamado pelo Tauri via sidecar
-├── maintenance.py          # Utilitário de reset e manutenção do banco
-├── schema.sql              # Schema do banco de dados (referência)
-└── generate_test_data.py   # Gerador de dados de teste para desenvolvimento
-\`\`\`
+
+│   │   ├── db.py
+
+│   │   ├── worker.py
+
+│   │   └── analytics.py
+
+│   └── raw/                    # Arquivos importados por hash
+
+├── api.py                      # Entrada Python (sidecar Tauri)
+
+├── maintenance.py              # Reset e manutenção do banco
+
+├── schema.sql                  # Schema do banco (referência)
+
+└── generate_test_data.py       # Gerador de dados de teste
 
 ### Como funciona
 
-O frontend (Vue 3) se comunica com o core Python através do mecanismo de sidecar do Tauri. O binário Python (\`velyza-core\`) roda como subprocesso e é responsável por todo o processamento pesado de dados:
-
-\`\`\`
+O frontend (Vue 3) se comunica com o core Python via sidecar do Tauri. O binário `velyza-core` roda como subprocesso e cuida de todo o processamento de dados:
 [Vue 3 UI] ──IPC Tauri──► [Shell Rust] ──sidecar──► [Core Python]
-                                │                          │
-                           [Eventos SO]             [Banco SQLite]
-                           [Diálogos de arquivo]   [app_data/raw/]
-\`\`\`
+
+│                          │
+
+[Eventos SO]             [Banco SQLite]
+
+[Diálogos de arquivo]   [app_data/raw/]
 
 O core Python opera em três modos:
-- \`--watch <pasta>\` — monitora uma pasta e ingere novos arquivos automaticamente
-- \`--analytics\` — executa o pipeline completo de analytics e retorna JSON
-- \`<caminho_arquivo>\` — processa um único arquivo sob demanda
+
+- `--watch <pasta>` — monitora uma pasta e ingere novos arquivos automaticamente
+- `--analytics` — executa o pipeline de analytics e retorna JSON
+- `<caminho_arquivo>` — processa um único arquivo sob demanda
 
 ---
 
@@ -79,76 +88,74 @@ O core Python opera em três modos:
 | Componentes UI | Radix Vue + Lucide Icons |
 | Gráficos | ApexCharts via vue3-apexcharts |
 | Core de Dados | Python 3 (binário compilado via PyInstaller) |
-| Banco Local | SQLite (via @tauri-apps/plugin-sql) |
+| Banco Local | SQLite via @tauri-apps/plugin-sql |
 | Sincronização | Supabase (templates e sync opcional) |
-| Persistência | @tauri-apps/plugin-store (configurações do app) |
+| Persistência | @tauri-apps/plugin-store |
 
 ---
 
 ## Schema do Banco de Dados
 
-O Velyza utiliza um banco SQLite local com as seguintes tabelas:
-
 | Tabela | Finalidade |
 |---|---|
-| \`files\` | Metadados de cada arquivo importado: hash, versão, status e contadores de diff |
-| \`file_rows\` | Todas as linhas parseadas por arquivo e versão — usadas para diff e auditoria |
-| \`inventory_snapshot\` | Estado atual do estoque por SKU (físico, reservado, disponível) |
-| \`canonical_sales\` | Registros de vendas deduplicados e autoritativos de todas as fontes |
-| \`aggregates_monthly\` | Agregados pré-calculados de receita e quantidade por mês, marketplace e SKU |
-| \`templates_local\` | Cache local de templates de mapeamento de colunas por formato de marketplace |
+| `files` | Metadados de cada arquivo: hash, versão, status e contadores de diff |
+| `file_rows` | Linhas parseadas por arquivo e versão — usadas para diff e auditoria |
+| `inventory_snapshot` | Estado atual do estoque por SKU (físico, reservado, disponível) |
+| `canonical_sales` | Registros de vendas deduplicados de todas as fontes |
+| `aggregates_monthly` | Agregados de receita e quantidade por mês, marketplace e SKU |
+| `templates_local` | Cache local de templates de mapeamento de colunas |
 
 ### Decisões de design
 
-**Deduplicação por hash:** Cada arquivo importado é identificado pelo seu hash SHA-256. Importar o mesmo arquivo duas vezes é seguro — o sistema detecta a duplicata e ignora o reprocessamento.
+**Deduplicação por hash:** Cada arquivo é identificado pelo seu SHA-256. Reimportar o mesmo arquivo é seguro — o sistema detecta e ignora.
 
-**Versionamento:** Quando um arquivo é atualizado (ex.: um marketplace exporta um relatório corrigido), o Velyza cria uma nova versão e calcula um diff (\`n_added\`, \`n_changed\`, \`n_removed\`), preservando o histórico completo.
+**Versionamento:** Quando um arquivo é atualizado, o Velyza cria uma nova versão e calcula o diff (`n_added`, `n_changed`, `n_removed`), preservando o histórico completo.
 
-**Chave de negócio:** Cada linha de venda é identificada pela chave composta \`YYYY-MM-DD|sku|store_id|order_id\`, garantindo deduplicação correta entre fontes e versões.
+**Chave de negócio:** Cada venda é identificada pela chave composta `YYYY-MM-DD|sku|store_id|order_id`, garantindo deduplicação entre fontes e versões.
 
 ---
 
 ## Pré-requisitos
 
 - Node.js 18+
-- Rust (stable)
+- Rust stable
 - Tauri CLI v2
-- Python 3.10+ (apenas para desenvolvimento — o binário de produção já está compilado)
+- Python 3.10+ (apenas para desenvolvimento)
 
 ---
 
 ## Como Executar
 
-\`\`\`bash
+```bash
 # Clone o repositório
 git clone https://github.com/jpbatista-dev/velyza.git
 cd velyza
 
-# Instale as dependências do frontend
+# Instale as dependências
 npm install
 
-# Execute em modo de desenvolvimento (hot reload)
+# Modo desenvolvimento
 npm run tauri dev
 
-# Gere o build de produção
+# Build de produção
 npm run tauri build
-\`\`\`
+```
 
-### Manutenção do banco de dados
+### Manutenção do banco
 
-\`\`\`bash
+```bash
 python maintenance.py
-\`\`\`
+```
 
-Deleta o \`app_data/app.sqlite\` existente, recria com o schema completo e confirma as tabelas criadas.
+Deleta o banco existente, recria com o schema completo e confirma as tabelas.
 
-### Gerando dados de teste
+### Dados de teste
 
-\`\`\`bash
+```bash
 python generate_test_data.py
-\`\`\`
+```
 
-Popula o banco com dados sintéticos de vendas para desenvolvimento e testes da interface.
+Popula o banco com dados sintéticos para desenvolvimento e testes da interface.
 
 ---
 
@@ -156,40 +163,39 @@ Popula o banco com dados sintéticos de vendas para desenvolvimento e testes da 
 
 ### Ingestão de Arquivos
 - Importação via drag-and-drop ou monitoramento de pasta
-- Detecção automática de formato e mapeamento de colunas via templates
+- Detecção automática de formato e mapeamento via templates
 - Deduplicação por hash — seguro reimportar o mesmo arquivo
-- Rastreamento de diff: registra quantas linhas foram adicionadas, alteradas ou removidas por importação
+- Rastreamento de diff por importação
 
 ### Controle de Estoque
-- Snapshot em tempo real do estoque por SKU
-- Rastreia estoque físico, reservado e disponível separadamente
+- Snapshot em tempo real por SKU
+- Estoque físico, reservado e disponível separados
 - Atualizado automaticamente a cada ingestão
 
 ### Dashboard de Analytics
 - Agregados de receita e quantidade por mês, marketplace e SKU
 - Comparação entre canais de venda
-- Alimentado pela classe \`AnalyticsEngine\` em Python
 
 ### Tela de Previsões
-- View dedicada (\`PredictionsView.vue\`) para previsão de tendências
+- View dedicada para previsão de tendências
 - Baseada no histórico canônico de vendas
 
 ### Sistema de Temas
-- Suporte completo a modo claro/escuro via composable \`useTheme.ts\`
+- Modo claro/escuro via composable `useTheme.ts`
 
-### Sistema de Templates
-- Cache local de templates de mapeamento de colunas por formato de marketplace
-- Sincronização opcional via Supabase para compartilhar templates entre dispositivos
+### Templates
+- Cache local de mapeamento de colunas por marketplace
+- Sincronização opcional via Supabase
 
 ---
 
 ## Roadmap
 
-- [ ] Sincronização em tempo real via Supabase para múltiplos dispositivos
+- [ ] Sincronização em tempo real via Supabase
 - [ ] Exportação de relatórios em PDF/XLSX
-- [ ] Alertas automáticos para estoque abaixo do mínimo
-- [ ] Suporte a mais marketplaces (Americanas, Amazon BR, TikTok Shop)
-- [ ] Biblioteca pública de templates via Supabase
+- [ ] Alertas de estoque mínimo
+- [ ] Suporte a Americanas, Amazon BR e TikTok Shop
+- [ ] Biblioteca pública de templates
 
 ---
 
