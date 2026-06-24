@@ -37,6 +37,16 @@ CREATE TABLE IF NOT EXISTS file_rows (
 );
 CREATE INDEX IF NOT EXISTS idx_file_rows_key ON file_rows(key);
 
+-- TABLE: inventory_snapshot (O estado atual do estoque do usuário)
+CREATE TABLE IF NOT EXISTS inventory_snapshot (
+  sku TEXT PRIMARY KEY,
+  product_name TEXT,
+  stock_physical REAL DEFAULT 0,
+  stock_reserved REAL DEFAULT 0,
+  stock_available REAL DEFAULT 0, -- O mais importante para nós
+  last_updated TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 -- TABLE: canonical_sales (estado canônico)
 CREATE TABLE IF NOT EXISTS canonical_sales (
   sale_id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -42,3 +42,6 @@ venv/
 *.db
 
 
+gerar_hash.py
+test_json_output.py
+reset_db.py

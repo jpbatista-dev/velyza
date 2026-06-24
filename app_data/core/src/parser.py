@@ -1,440 +1,291 @@
 import pandas as pd
 import json
 import hashlib
-from datetime import datetime
+import warnings
 from pathlib import Path
-from typing import Tuple, Dict, Any, List, Optional
+from io import StringIO
+from typing import Tuple, Dict, Any, List
 
-# Importa o mapeador de colunas
+# Importação relativa
 try:
     from .column_mapper import (
         auto_map_columns, 
         apply_mapping, 
         generate_signature_hash,
-        map_columns_from_template,
-        fetch_template_from_supabase,
-        get_mapping_confidence
+        fetch_template_from_supabase
     )
     MAPPER_AVAILABLE = True
 except ImportError:
     MAPPER_AVAILABLE = False
-    print(json.dumps({
-        "type": "log", "level": "warn",
-        "message": "column_mapper não disponível. Usando validação estrita."
-    }, ensure_ascii=False))
 
-REQUIRED_COLS = ["date", "sku", "quantity", "revenue"]
-OPTIONAL_COLS = ["store_id", "order_id", "product_name"] 
+# Limpa logs
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=FutureWarning)
 
-def generate_row_hash(row: pd.Series) -> str:
-    """Gera hash único para o conteúdo da linha."""
-    order_id = row.get('order_id', '')
-    order_id_str = str(order_id) if pd.notna(order_id) else ''
-    
-    content = f"{row['date']}|{row['sku']}|{row.get('store_id', '')}|{order_id_str}|{row['quantity']}|{row['revenue']}"
-    return hashlib.md5(content.encode()).hexdigest()
+# === DEFINIÇÃO DE PERFIS DE ARQUIVO ===
+REQUIRED_SALES_COLS = ["date", "quantity", "revenue"]
+# Para inventário, exigimos pelo menos SKU e o saldo disponível
+REQUIRED_INVENTORY_COLS = ["sku", "stock_available"] 
 
-def generate_business_key(row: pd.Series) -> str:
+def is_ole2_binary(file_path: Path) -> bool:
+    """Detecta assinatura de binário Excel antigo."""
+    try:
+        with open(file_path, 'rb') as f:
+            return f.read(8) == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
+    except:
+        return False
+
+def read_excel_with_calamine_direct(file_path: Path, header_row: int = 0) -> pd.DataFrame:
     """
-    Gera chave de negócio única para upsert.
-    Formato: YYYY-MM-DD|sku|store_id|order_id
-    
-    Se order_id não existir, usa source_row_index como fallback.
+    Usa a biblioteca python_calamine DIRETAMENTE, bypassando o Pandas.
+    Isso resolve problemas de versão do Pandas ou incompatibilidade de engines.
     """
-    date = row['date']
-    sku = row['sku']
-    store_id = row.get('store_id', 'default')
-    
-    # Tenta usar order_id se disponível
-    order_id = row.get('order_id', None)
-    
-    if order_id and pd.notna(order_id) and str(order_id).strip():
-        # Limpa o order_id (remove espaços e caracteres especiais)
-        order_id_clean = str(order_id).strip().replace('|', '-')
-        return f"{date}|{sku}|{store_id}|{order_id_clean}"
-    else:
-        # Fallback: usa o índice da linha no arquivo original
-        row_index = row.get('_source_row_index', row.name)
-        return f"{date}|{sku}|{store_id}|row_{row_index}"
-    
-def get_error_response(title: str, message: str, actions: List[str]) -> Dict[str, Any]:
-    return {
-        "title": title,
-        "message": message,
-        "actions": actions
-    }
+    try:
+        from python_calamine import CalamineWorkbook
+        
+        # Carrega o workbook usando a lib Rust
+        wb = CalamineWorkbook.from_path(str(file_path))
+        
+        # Pega a primeira planilha (padrão)
+        if len(wb.sheet_names) > 0:
+            # .to_python() retorna uma lista de listas: [['header1', 'header2'], [val1, val2]]
+            rows = wb.get_sheet_by_index(0).to_python()
+            
+            if not rows:
+                return None
+                
+            # Se o header_row não for 0, precisamos fatiar
+            if header_row < len(rows):
+                header = rows[header_row]
+                data = rows[header_row + 1:]
+                return pd.DataFrame(data, columns=header)
+            else:
+                return pd.DataFrame(rows)
+                
+    except ImportError:
+        print(json.dumps({"type": "log", "level": "error", "message": "❌ Biblioteca 'python-calamine' não encontrada. Instale com: pip install python-calamine"}, ensure_ascii=False))
+        return None
+    except Exception as e:
+        print(json.dumps({"type": "log", "level": "warn", "message": f"Falha no Calamine Direto: {e}"}, ensure_ascii=False))
+        return None
+    return None
 
-def parse_file(file_path: Path, supabase_client=None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+def load_dataframe_robust(file_path: Path, header_row: int = 0) -> Tuple[pd.DataFrame, str]:
     """
-    Lê CSV/XLSX e normaliza.
-    Retorna: (DataFrame Processado, Erro/None)
+    Estratégia Blindada: Calamine Direto -> Excel Engines -> HTML -> CSV
     """
     ext = file_path.suffix.lower()
+    is_binary = is_ole2_binary(file_path)
     
-    try:
-        if ext == '.csv':
-            try:
-                df = pd.read_csv(file_path, encoding='utf-8')
-            except UnicodeDecodeError:
-                df = pd.read_csv(file_path, encoding='latin1', sep=None, engine='python')
-
-        elif ext in ['.xlsx', '.xls']:
-            df = None
-            
-            # === ESTRATÉGIA DE LEITURA DE EXCEL ===
-            # Tentamos múltiplas engines na ordem de robustez
-            
-            if ext == '.xlsx':
-                # Para .xlsx, openpyxl é suficiente
-                try:
-                    df = pd.read_excel(file_path, engine='openpyxl')
-                except Exception as e:
-                    return None, get_error_response("Erro ao ler .xlsx", f"Falha ao processar arquivo Excel: {str(e)}", ["OK"])
-            
-            elif ext == '.xls':
-                # Para .xls antigos, tentamos várias estratégias
-                engines_to_try = [
-                    ('xlrd', 'xlrd'),
-                    ('calamine', 'python-calamine'),
-                ]
-                
-                for engine_name, package_name in engines_to_try:
-                    try:
-                        print(json.dumps({
-                            "type": "log", "level": "info",
-                            "message": f"Tentando engine {engine_name}..."
-                        }, ensure_ascii=False))
-                        
-                        df = pd.read_excel(file_path, engine=engine_name)
-                        
-                        print(json.dumps({
-                            "type": "log", "level": "info",
-                            "message": f"✅ Sucesso ao ler com {engine_name}"
-                        }, ensure_ascii=False))
-                        break
-                    
-                    except ImportError:
-                        print(json.dumps({
-                            "type": "log", "level": "debug",
-                            "message": f"Engine {engine_name} não instalada (pip install {package_name})"
-                        }, ensure_ascii=False))
-                        continue
-                    
-                    except Exception as e:
-                        error_msg = str(e).lower()
-                        print(json.dumps({
-                            "type": "log", "level": "debug",
-                            "message": f"Engine {engine_name} falhou: {str(e)[:100]}"
-                        }, ensure_ascii=False))
-                        
-                        # Se for erro de formato, não é Excel real
-                        if "unsupported format" in error_msg or "workbook" in error_msg or "ole2" in error_msg:
-                            continue
-                        # Se for erro de corrupção, tenta próxima engine
-                        elif "corruption" in error_msg or "not a valid" in error_msg:
-                            continue
-                        else:
-                            # Erro desconhecido, tenta próxima engine
-                            continue
-                
-                # Se nenhuma engine funcionou, tenta "falso XLS"
-                if df is None:
-                    print(json.dumps({
-                        "type": "log", "level": "warn", 
-                        "message": "Nenhuma engine Excel funcionou. Tentando como 'falso XLS' (HTML/CSV)..."
-                    }, ensure_ascii=False))
-                    
-                    encodings_to_try = ['utf-8', 'latin1', 'cp1252', 'iso-8859-1']
-                    last_error = None
-                    
-                    # TENTATIVA: Ler como HTML Table
-                    for enc in encodings_to_try:
-                        try:
-                            from io import StringIO
-                            with open(file_path, 'r', encoding=enc) as f:
-                                html_content = f.read()
-                            
-                            dfs = pd.read_html(StringIO(html_content))
-                            
-                            if dfs and len(dfs) > 0:
-                                df = dfs[0]
-                                print(json.dumps({
-                                    "type": "log", "level": "info", 
-                                    "message": f"Sucesso ao ler HTML com encoding: {enc}"
-                                }, ensure_ascii=False))
-                                break
-                        
-                        except (UnicodeDecodeError, ValueError, Exception) as read_error:
-                            last_error = read_error
-                            continue
-                    
-                    # TENTATIVA: Ler como CSV/TSV
-                    if df is None:
-                        print(json.dumps({
-                            "type": "log", "level": "warn", 
-                            "message": "HTML falhou. Tentando como CSV/TSV..."
-                        }, ensure_ascii=False))
-                        
-                        encodings_to_try_csv = ['utf-8', 'latin1', 'cp1252', 'iso-8859-1', 'utf-16', 'utf-16-le', 'utf-16-be']
-                        
-                        for enc in encodings_to_try_csv:
-                            for sep in ['\t', ';', ',']:
-                                try:
-                                    test_df = pd.read_csv(file_path, sep=sep, encoding=enc, on_bad_lines='skip', nrows=5)
-                                    
-                                    if test_df is not None and len(test_df.columns) > 1:
-                                        first_col = str(test_df.columns[0])
-                                        
-                                        # Valida se não tem gibberish
-                                        if len(first_col) > 0 and not any(ord(c) > 127 and ord(c) < 160 for c in first_col[:50]):
-                                            df = pd.read_csv(file_path, sep=sep, encoding=enc, on_bad_lines='skip')
-                                            
-                                            print(json.dumps({
-                                                "type": "log", "level": "info", 
-                                                "message": f"Sucesso ao ler como CSV com sep='{sep}' e encoding: {enc}"
-                                            }, ensure_ascii=False))
-                                            break
-                                
-                                except Exception as csv_error:
-                                    last_error = csv_error
-                                    continue
-                            
-                            if df is not None and len(df.columns) > 1:
-                                break
-                    
-                    if df is None:
-                        return None, get_error_response(
-                            "Erro ao ler arquivo", 
-                            f"Não foi possível ler o arquivo .xls com nenhum método. Verifique se o arquivo não está corrompido.",
-                            ["OK", "Ver logs"]
-                        )
-        else:
-            return None, get_error_response("Formato inválido", f"Extensão {ext} não suportada.", ["OK"])
-
-    except Exception as e:
-        return None, get_error_response("Erro ao importar", f"Falha crítica na leitura: {str(e)}", ["OK", "Abrir logs"])
-
-    # 1. Primeiro: Captura os headers puros (sem mexer em nada)
-    raw_headers = list(df.columns)
-
-    # 2. Segundo: Normaliza para o Pandas trabalhar (o que já existia)
-    df.columns = [str(c).strip().lower() for c in df.columns]
-    
-    # 3. Terceiro: Segue o baile com o mapeador usando o raw_headers
-    if MAPPER_AVAILABLE:
-        sig_hash = generate_signature_hash(raw_headers, keep_order=True)
-    
-    # === DEBUG: Log das colunas detectadas ===
-    print(json.dumps({
-        "type": "log", "level": "debug",
-        "message": f"Colunas detectadas ({len(df.columns)}): {df.columns.tolist()[:10]}"  # Mostra só as 10 primeiras
-    }, ensure_ascii=False))
-    
-    # === SISTEMA DE MAPEAMENTO INTELIGENTE ===
-    original_file_columns = df.columns.tolist()
-    
-    if MAPPER_AVAILABLE:
-        # Busca template usando o sig_hash gerado lá em cima (com cabeçalhos puros)
-        template = None
-        if supabase_client:
-            template = fetch_template_from_supabase(sig_hash, supabase_client)
-            
-            if template:
-                print(json.dumps({"type": "log", "level": "info", "message": f"✅ Template: {template['name']}"}, ensure_ascii=False))
-
-                raw_mapping = template.get('mapping', {})
-                template_mapping = json.loads(raw_mapping) if isinstance(raw_mapping, str) else raw_mapping
-
-                # Aplica o mapeamento (agora funciona corretamente)
-                df = apply_mapping(df, template_mapping)
-
-                from .column_mapper import COLUMN_ALIASES
-
-                print(json.dumps({
-                    "type": "log", 
-                    "level": "debug", 
-                    "message": "🔄 Rodando Padronização Canônica..."
-                    }, ensure_ascii=False))
-                
-                cols_to_rename = {}
-                existing_cols = set(df.columns) # Cache para performance
-
-                for canonical_name, aliases in COLUMN_ALIASES.items():
-                    # Se a coluna oficial já existe, pula
-                    if canonical_name in existing_cols:
-                        continue
-                    
-                    # Se não existe, procura se algum apelido está presente no DataFrame
-                    for alias in aliases:
-                        if alias in existing_cols:
-                            # ACHOU! Ex: achou 'numero_nota', vai virar 'order_id'
-                            cols_to_rename[alias] = canonical_name
-                            print(json.dumps({
-                                "type": "log", "level": "debug", 
-                                "message": f"✨ Padronizando: '{alias}' -> '{canonical_name}'"
-                            }, ensure_ascii=False))
-                            break # Para de procurar aliases para este campo
-                
-                if cols_to_rename:
-                    df = df.rename(columns=cols_to_rename)
-
-    # === LIMPEZA E VALIDAÇÃO ===
-    # 1. Valida colunas obrigatórias
-    missing = [col for col in REQUIRED_COLS if col not in df.columns]
-    if missing:
-        return None, get_error_response("Erro de Mapeamento", f"Faltam colunas: {', '.join(missing)}", ["Mapear"])
-
-    # 2. Garante que colunas opcionais existam com valores padrão
-    optional_defaults = {
-        'store_id': 'default',
-        'order_id': None,  # Será tratado na geração da key
-        'product_name': 'Unknown Product'
-    }
-    
-    for col, default_value in optional_defaults.items():
-        if col not in df.columns:
-            df[col] = default_value
-            if col == 'order_id':
-                print(json.dumps({
-                    "type": "log", 
-                    "level": "warn", 
-                    "message": f"⚠️ Coluna '{col}' ausente. Chaves usarão índice da linha como fallback."
-                }, ensure_ascii=False))
-            else:
-                print(json.dumps({
-                    "type": "log", 
-                    "level": "debug", 
-                    "message": f"⚠️ Coluna '{col}' ausente. Usando valor padrão: '{default_value}'"
-                }, ensure_ascii=False))
-
-    # 3. Limpeza de tipos (Data e Números)
-    # Lista de formatos para tentar (do mais específico ao mais genérico)
-    date_formats_to_try = [
-    '%d/%m/%Y',      # 01/09/2025 (brasileiro)
-    '%Y-%m-%d',      # 2025-09-01 (ISO)
-    '%d-%m-%Y',      # 01-09-2025
-    '%d/%m/%y',      # 01/09/25
-    ]
-
-    date_converted = False
-    for fmt in date_formats_to_try:
+    # 1. Prioridade Absoluta: Calamine (para .xls e .xlsx binários)
+    if is_binary or ext in ['.xls', '.xlsx']:
+        # Tenta método direto (mais confiável)
+        df = read_excel_with_calamine_direct(file_path, header_row)
+        if df is not None:
+             return df, "✅ Lido via Calamine (Direct Rust Mode)"
+             
+        # Se falhar, tenta via Pandas (openpyxl) - Calamine via Pandas costuma falhar se o direto falhou
         try:
-            df['date'] = pd.to_datetime(df['date'], format=fmt, errors='coerce')
-            invalid = df['date'].isna().sum()
-
-            # Se conseguiu converter mais de 90% das datas, aceita
-            if invalid < len(df) * 0.1:
-                print(json.dumps({
-                    "type": "log", 
-                    "level": "info",
-                    "message": f"✅ Datas convertidas usando formato: {fmt}"
-                }, ensure_ascii=False))
-                date_converted = True
-                break
-        except Exception as e:
-            continue
-
-    # Se nenhum formato específico funcionou, tenta detecção automática
-    if not date_converted:
-        print(json.dumps({
-            "type": "log", 
-            "level": "warn",
-            "message": "⚠️ Formatos padrão falharam. Usando detecção automática (dayfirst=True)..."
-        }, ensure_ascii=False))
-
-        df['date'] = pd.to_datetime(df['date'], dayfirst=True, errors='coerce')
-
-    # Remove linhas com datas inválidas
-    invalid_dates = df['date'].isna().sum()
-    if invalid_dates > 0:
-        print(json.dumps({
-            "type": "log", 
-            "level": "warn",
-            "message": f"⚠️ Removendo {invalid_dates} linhas com datas inválidas"
-        }, ensure_ascii=False))
-        df = df.dropna(subset=['date'])
-
-    # Validação: verifica se sobrou dados
-    if len(df) == 0:
-        return None, get_error_response(
-            "Erro de Dados", 
-            "Nenhuma linha válida após limpeza de datas. Verifique o formato das datas no arquivo.",
-            ["OK"]
-        )
-
-    # Converte para string formato ISO de forma segura
-    try:
-        df['date'] = df['date'].dt.strftime('%Y-%m-%d')
-    except AttributeError:
-        # Fallback se .dt não funcionar
-        df['date'] = df['date'].apply(lambda x: x.strftime('%Y-%m-%d') if pd.notna(x) else None)
-        df = df.dropna(subset=['date'])
-
-    for col in ['quantity', 'revenue']:
-        if col in df.columns:
-            # Converte para string -> remove pontos e R$ -> troca vírgula por ponto -> float
-            df[col] = df[col].astype(str).str.replace(r'[R$\.\s]', '', regex=True).str.replace(',', '.').astype(float)
-
-    # === [NOVO] LIMPEZA NUMÉRICA (BRAZILIAN STYLE) ===
-    # Esta função remove pontos de milhar e troca vírgula por ponto
-    def clean_numeric(value):
-        if pd.isna(value) or value == "":
-            return 0.0
-        try:
-            if isinstance(value, str):
-                # Remove R$, remove pontos de milhar, troca vírgula decimal por ponto
-                value = value.replace('R$', '').replace('.', '').replace(',', '.').strip()
-            return float(value)
+            df = pd.read_excel(file_path, header=header_row, engine='openpyxl')
+            return df, "✅ Lido via OpenPyXL"
         except:
-            return 0.0
+            pass
+            
+        # IMPORTANTE: Não tentamos xlrd aqui para evitar o erro "Workbook Corruption" no terminal.
+        if is_binary:
+            return None, "❌ Arquivo binário detectado e Calamine falhou. Verifique se o arquivo não está corrompido."
 
-    print(json.dumps({
-        "type": "log", "level": "info",
-        "message": "Limpando valores numéricos (Quantidade e Receita)..."
-    }, ensure_ascii=False))
+    # 2. Estratégia Falso XLS (HTML)
+    content = ""
+    try:
+        with open(file_path, 'r', encoding='latin1') as f: content = f.read()
+    except:
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f: content = f.read()
+        except: pass
 
-    # Aplicamos a limpeza nas colunas principais
-    if 'quantity' in df.columns:
-        df['quantity'] = df['quantity'].apply(clean_numeric)
-    
-    if 'revenue' in df.columns:
-        df['revenue'] = df['revenue'].apply(clean_numeric)
+    if "<table" in content.lower() or "<tr" in content.lower():
+        try:
+            dfs = pd.read_html(StringIO(content), header=header_row, flavor=['lxml', 'bs4'])
+            if dfs: return max(dfs, key=lambda x: x.shape[1]), "✅ Lido via HTML Parser"
+        except: pass
 
-    # === GERAÇÃO DE HASHES E CHAVES ===
-    # Adiciona índice da linha fonte para uso na chave (fallback)
-    df['_source_row_index'] = range(len(df))
+    # 3. Estratégia Texto/CSV
+    if not is_binary:
+        try:
+            df = pd.read_csv(file_path, sep=None, engine='python', header=header_row, on_bad_lines='skip')
+            if len(df.columns) > 1: return df, "✅ Lido via CSV Parser"
+        except: pass
 
-    # Agora que os dados estão limpos, os hashes serão consistentes
-    df['row_hash'] = df.apply(generate_row_hash, axis=1)
-    df['key'] = df.apply(generate_business_key, axis=1)
-    
-    # Serialização de Extras (colunas que não são obrigatórias)
-    core_cols = REQUIRED_COLS + ['store_id', 'order_id', 'product_name', 'row_hash', 'key', '_source_row_index']
-    extra_cols = [c for c in df.columns if c not in core_cols]
-    
-    def serialize_extras(row):
-        # Garante que campos extras também sejam convertidos para string de forma segura
-        return json.dumps({c: str(row[c]) for c in extra_cols}, ensure_ascii=False)
+    return None, "Falha crítica: Nenhum método funcionou."
+
+def find_header_row(file_path: Path) -> int:
+    keywords = ['data', 'sku', 'produto', 'quantidade', 'valor', 'total', 'estoque', 'disponível', 'físico']
+    try:
+        # Usa o load robusto para pegar amostra
+        df_head, _ = load_dataframe_robust(file_path, header_row=0)
+        if df_head is None: return 0
         
-    df['extras_json'] = df.apply(serialize_extras, axis=1)
+        df_head = df_head.head(25)
+        best_row = 0
+        max_matches = 0
+        
+        for i, row in df_head.iterrows():
+            row_str = " ".join([str(x).lower() for x in row.values if pd.notna(x)])
+            matches = sum(1 for k in keywords if k in row_str)
+            if matches > max_matches:
+                max_matches = matches
+                best_row = i
+        if max_matches >= 2: return best_row
+    except: pass
+    return 0
 
-    # === [DEBUG SENIOR] INSPEÇÃO FINAL ===
-    print(json.dumps({
-        "type": "log", "level": "debug",
-        "message": "🔬 RAIO-X DOS DADOS PROCESSADOS (Primeiras 3 linhas):"
-    }, ensure_ascii=False))
-    
-    # Seleciona apenas as colunas vitais para visualização limpa
-    cols_to_show = ['date', 'sku', 'quantity', 'revenue', 'store_id', 'order_id', 'product_name', 'key']
-    cols_present = [c for c in cols_to_show if c in df.columns]
-    
-    # Imprime como tabela formatada no terminal
-    print(df[cols_present].head(3).to_markdown(index=False)) 
-    
-    print(json.dumps({
-        "type": "log", "level": "debug",
-        "message": f"📊 Totais verificados: Qtd={df['quantity'].sum():.2f} | Receita={df['revenue'].sum():.2f}"
-    }, ensure_ascii=False))
-    # =====================================
+def clean_numeric_brazil(value):
+    if pd.isna(value) or value == "": return 0.0
+    if isinstance(value, (int, float)): return float(value)
+    s = str(value).strip().replace('R$', '').replace('US$', '').strip()
+    try:
+        if ',' in s and '.' in s:
+            if s.rfind(',') > s.rfind('.'): s = s.replace('.', '').replace(',', '.')
+            else: s = s.replace(',', '')
+        elif ',' in s: s = s.replace(',', '.')
+        return float(s)
+    except: return 0.0
 
-    return df, None
+def generate_row_hash(row: pd.Series) -> str:
+    """
+    Hash polimórfico: serializa o dicionário da linha para garantir unicidade
+    independente se é venda (com data) ou estoque (sem data).
+    """
+    # Converte a linha para dict, ordena chaves para consistência e faz hash
+    row_dict = row.to_dict()
+    # Remove campos internos voláteis se existirem
+    for k in ['_source_row_index', 'key', 'extras_json']:
+        row_dict.pop(k, None)
+        
+    content = json.dumps(row_dict, sort_keys=True, default=str)
+    return hashlib.md5(content.encode()).hexdigest()
+
+def generate_business_key(row):
+    """
+    Gera chave baseada no tipo de dado detectado na linha.
+    """
+    # SE TIVER DATA = VENDA
+    if pd.notna(row.get('date')) and str(row.get('date')).strip() != '':
+        d = str(row['date'])
+        s = str(row.get('sku', '')).strip()
+        st = str(row.get('store_id', 'default')).strip()
+        
+        oid = str(row.get('order_id', '')).replace('.0', '').replace('nan', '').strip()
+        inv = str(row.get('invoice_number', '')).replace('.0', '').replace('nan', '').strip()
+        
+        primary_id = oid if oid else (inv if inv else f"row_{row.get('_source_row_index', 0)}")
+        return f"{d}|{s}|{st}|{primary_id}"
+    
+    # SENÃO = ESTOQUE (Chave é apenas o SKU)
+    else:
+        sku = str(row.get('sku', '')).strip()
+        if not sku:
+            # Fallback se não tiver SKU no estoque (raro, mas possível)
+            return f"STOCK|ROW_{row.get('_source_row_index', 0)}"
+        return f"STOCK|{sku}"
+
+def parse_file(file_path: Path, supabase_client=None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    # 1. Carga Inicial
+    header_row = find_header_row(file_path)
+    load_result = load_dataframe_robust(file_path, header_row=header_row)
+    if load_result[0] is None: return None, {"title": "Erro", "message": load_result[1], "actions": []}
+    
+    df, success_msg = load_result
+    print(json.dumps({"type": "log", "level": "info", "message": success_msg}, ensure_ascii=False))
+    
+    # 2. Mapeamento
+    df.columns = [str(c).strip() for c in df.columns]
+    sig_hash = generate_signature_hash(list(df.columns))
+    
+    if MAPPER_AVAILABLE and supabase_client:
+        template = fetch_template_from_supabase(sig_hash, supabase_client)
+        if template:
+            print(json.dumps({"type": "log", "level": "info", "message": f"✅ Template: {template.get('name')}"}, ensure_ascii=False))
+            mapping = template.get('mapping', {})
+            if isinstance(mapping, str): mapping = json.loads(mapping)
+            df = apply_mapping(df, mapping)
+    
+    # Auto-Map se não tiver template
+    if MAPPER_AVAILABLE:
+        auto_mapping, _ = auto_map_columns(list(df.columns))
+        # Aplica o que achou (seja venda ou estoque)
+        df = apply_mapping(df, {k: v for k, v in auto_mapping.items()})
+
+    # 3. DETECÇÃO DE TIPO (Cérebro Sênior)
+    # Verifica presença de colunas obrigatórias para decidir o fluxo
+    has_sales_cols = all(c in df.columns for c in REQUIRED_SALES_COLS)
+    has_inventory_cols = all(c in df.columns for c in REQUIRED_INVENTORY_COLS)
+    
+    file_type = "unknown"
+    
+    if has_sales_cols:
+        file_type = "sales"
+    elif has_inventory_cols:
+        file_type = "inventory"
+        print(json.dumps({"type": "log", "level": "info", "message": "📦 Modo Inventário Ativado"}, ensure_ascii=False))
+    else:
+        # Debug: mostra o que tem para ajudar o usuário
+        return None, {
+            "title": "Formato Desconhecido", 
+            "message": f"Não detectei Vendas (falta {REQUIRED_SALES_COLS}) nem Estoque (falta {REQUIRED_INVENTORY_COLS}). Colunas: {list(df.columns)[:5]}", 
+            "actions": ["Verificar Template"]
+        }
+
+    # 4. Processamento Específico
+    if file_type == "sales":
+        # Lógica de Vendas
+        if 'sku' not in df.columns and 'product_name' not in df.columns:
+            return None, {"title": "Erro", "message": "Vendas precisam de SKU ou Nome.", "actions": []}
+            
+        df['date'] = pd.to_datetime(df['date'], dayfirst=True, errors='coerce')
+        df = df.dropna(subset=['date'])
+        df['date'] = df['date'].dt.strftime('%Y-%m-%d')
+        
+        for col in ['quantity', 'revenue']:
+            if col in df.columns: df[col] = df[col].apply(clean_numeric_brazil)
+            
+    elif file_type == "inventory":
+        # Lógica de Estoque
+        for col in ['stock_physical', 'stock_available', 'stock_reserved']:
+            if col in df.columns: df[col] = df[col].apply(clean_numeric_brazil)
+            else: df[col] = 0.0 # Se não tiver coluna, assume 0
+
+    # 5. Tratamento Comum (Defaults e Limpeza)
+    common_defaults = ['store_id', 'order_id', 'invoice_number', 'product_name', 'sku']
+    for col in common_defaults:
+        if col not in df.columns: df[col] = ''
+
+    # Fallback SKU (se for venda sem sku, usa nome; se estoque sem sku, é erro crítico mas geramos temp)
+    if 'sku' not in df.columns:
+        df['sku'] = df['product_name'].apply(lambda x: hashlib.md5(str(x).encode()).hexdigest()[:10].upper())
+
+    # Limpeza Strings
+    for col in ['sku', 'order_id', 'invoice_number', 'product_name']:
+        df[col] = df[col].astype(str).str.replace(r'\.0$', '', regex=True).str.strip().replace('nan', '')
+
+    # 6. Chaves Finais
+    df['_source_row_index'] = range(len(df))
+    df['key'] = df.apply(generate_business_key, axis=1)
+    df['row_hash'] = df.apply(generate_row_hash, axis=1)
+
+    # 7. Extras
+    # Define colunas "core" que não vão para o JSON
+    core_cols = REQUIRED_SALES_COLS + REQUIRED_INVENTORY_COLS + common_defaults + \
+                ['key', 'row_hash', '_source_row_index', 'stock_physical', 'stock_reserved']
+    
+    extra_cols = [c for c in df.columns if c not in core_cols]
+    df['extras_json'] = df.apply(lambda row: json.dumps({c: str(row[c]) for c in extra_cols}, ensure_ascii=False), axis=1)
+
+    # Debug
+    debug_cols = ['date', 'sku', 'quantity', 'revenue'] if file_type == 'sales' else ['sku', 'stock_available', 'stock_reserved']
+    print(json.dumps({"type": "log", "level": "debug", "message": f"🔬 DADOS ({file_type.upper()}):"}, ensure_ascii=False))
+    print(df[[c for c in debug_cols if c in df.columns]].head(3).to_string(index=False))
+
+    # Retorna DF e metadados com o tipo
+    return df, {"file_type": file_type}

@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { initLocalDb, getRecentFiles } from '../../services/db';  
+import { initLocalDb } from '../../services/db';  
 import { supabase } from '../../services/supabase';
-import { ref, onMounted, onUnmounted } from 'vue';
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
 import { 
   User, LogOut, History, Folder, Loader2, 
   AlertTriangle, CheckCircle2, FileSpreadsheet, 
-  ChevronDown, ChevronUp, Activity, PlayCircle, StopCircle
+  Activity, PlayCircle
 } from 'lucide-vue-next';
 import VueApexCharts from "vue3-apexcharts";
 import type { ApexOptions } from 'apexcharts';
@@ -14,6 +14,12 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { Store } from '@tauri-apps/plugin-store';
 import { exists } from '@tauri-apps/plugin-fs';
 import { Command, type Child } from '@tauri-apps/plugin-shell';
+
+import PredictionsView from './PredictionsView.vue';
+
+// IMPORTANTE: Traz o tema para controlar o gráfico dinamicamente
+import { useTheme } from '../../composables/useTheme'; 
+const { isDark } = useTheme(); 
 
 // --- ESTADO DA UI ---
 const emit = defineEmits(['logout', 'open-settings']);
@@ -24,19 +30,23 @@ const isLoading = ref(false);
 const folderPath = ref<string | null>(null);
 const folderError = ref(false); 
 const totalFilesDetected = ref(0); 
-const monitorStatus = ref("Inativo"); 
+const monitorStatus = ref("Aguardando"); 
 let store: Store | null = null; 
 let pythonProcess: Child | null = null;
 
-// --- DADOS ---
+// --- DADOS REAIS ---
 interface ProcessedFile {
   name: string;
   time: string;
   status: 'success' | 'error';
 }
 const history = ref<ProcessedFile[]>([]);
-const isHistoryOpen = ref(true); // Começa aberto para preencher o layout
 const systemLogs = ref<string[]>([]);
+
+// --- CHART STATE (REAL-TIME PULSE) ---
+const chartData = ref<number[]>(new Array(20).fill(0));
+let chartInterval: any = null;
+let activityBuffer = 0; 
 
 const addLog = (msg: string, level: string = 'info') => {
   const time = new Date().toLocaleTimeString('pt-BR', { hour12: false });
@@ -47,14 +57,6 @@ const addLog = (msg: string, level: string = 'info') => {
 onMounted(async () => {
   try {
     await initLocalDb();
-    // Carregar histórico real do banco se necessário
-    // const localHistory = await getRecentFiles(); 
-    
-    // Teste Supabase silencioso
-    supabase.from('templates').select('id').limit(1).then(({ error }) => {
-      if (!error) console.log("✅ Supabase conectado");
-    });
-
     store = await Store.load('settings.json');
     const savedPath = await store.get<string>('watch_path');
     
@@ -67,6 +69,7 @@ onMounted(async () => {
         folderError.value = true;
       }
     }
+    startChartHeartbeat();
   } catch (err) {
     addLog(`Erro crítico: ${err}`, 'error');
   }
@@ -74,6 +77,7 @@ onMounted(async () => {
 
 onUnmounted(async () => {
   if (pythonProcess) await pythonProcess.kill();
+  if (chartInterval) clearInterval(chartInterval);
 });
 
 const startWatchdog = async (path: string) => {
@@ -83,25 +87,39 @@ const startWatchdog = async (path: string) => {
   try {
     const command = Command.sidecar('binaries/velyza-core', ['--watch', path]);
     
-    command.stdout.on('data', (line) => {
-      try {
-        const data = JSON.parse(line);
-        if (data.type === 'log') addLog(data.message, data.level);
-        if (data.type === 'stats') {
-          totalFilesDetected.value = data.total_existing;
-          monitorStatus.value = "Ativo";
-          addLog(`Monitoramento iniciado. ${data.total_existing} arquivos na fila.`);
-        }
-        if (data.type === 'success') {
-          history.value.unshift({ name: data.file_name, time: data.timestamp, status: 'success' });
-          if (history.value.length > 30) history.value.pop();
-          updateChart();
-          totalFilesDetected.value++;
-        }
-        if (data.type === 'error') addLog(data.message, 'error');
-      } catch (e) {
-        // Ignora logs brutos que não são JSON
+    command.stdout.on('data', (rawOutput) => {
+      const lines = rawOutput.toString().split('\n');
+      for (const line of lines) {
+        if (!line.trim()) continue; 
+        try {
+          const data = JSON.parse(line);
+          if (data.type === 'log') addLog(data.message, data.level);
+          
+          if (data.type === 'status' && data.message.includes('Monitoramento Iniciado')) {
+             monitorStatus.value = "Ativo";
+             addLog("Monitoramento confirmado.", "success");
+          }
+
+          if (data.title === 'Importação concluída' || (data.type === 'success' && data.message.includes('Mapeamento'))) {
+            let fileName = "Arquivo processado";
+            if (data.message && (data.message.includes('.xls') || data.message.includes('.csv'))) {
+               const parts = data.message.split(' ');
+               fileName = parts.find((w:string) => w.includes('.')) || fileName;
+            }
+            if (data.data && data.data.type) fileName = `Dados de ${data.data.type === 'sales' ? 'Vendas' : 'Estoque'}`;
+            const timestamp = new Date().toLocaleTimeString('pt-BR');
+            history.value.unshift({ name: fileName, time: timestamp, status: 'success' });
+            if (history.value.length > 50) history.value.pop();
+            totalFilesDetected.value++;
+            activityBuffer += 1; 
+          }
+          if (data.type === 'error') addLog(data.message, 'error');
+        } catch (e) { }
       }
+    });
+
+    command.stderr.on('data', (line) => {
+      addLog(`Core Error: ${line}`, 'error');
     });
 
     pythonProcess = await command.spawn();
@@ -109,6 +127,16 @@ const startWatchdog = async (path: string) => {
     monitorStatus.value = "Erro";
     addLog(`Falha no sidecar: ${err}`, 'error');
   }
+};
+
+const startChartHeartbeat = () => {
+  chartInterval = setInterval(() => {
+    const newData = [...chartData.value.slice(1)];
+    newData.push(activityBuffer);
+    chartData.value = newData;
+    series.value = [{ name: "Arquivos/seg", data: newData }];
+    activityBuffer = 0; 
+  }, 1000);
 };
 
 const selectFolder = async () => {
@@ -123,40 +151,38 @@ const selectFolder = async () => {
       }
       startWatchdog(selected);
     }
-  } catch (err) {
-    console.error(err);
-  }
+  } catch (err) { console.error(err); }
 };
-
-const toggleHistory = () => isHistoryOpen.value = !isHistoryOpen.value;
 
 const handleViewChange = (mode: string) => {
   viewMode.value = mode;
   isLoading.value = true;
-  setTimeout(() => isLoading.value = false, 500);
+  setTimeout(() => isLoading.value = false, 300);
 };
 
-const updateChart = () => {
-  const newData = [...series.value[0].data];
-  newData.push(Math.floor(Math.random() * 10) + 5); // Simulação visual
-  if (newData.length > 15) newData.shift();
-  series.value = [{ ...series.value[0], data: newData }];
-};
+// --- CHART CONFIG DINÂMICO ---
+// Computed properties para cores do gráfico baseadas no tema
+const chartThemeMode = computed(() => isDark.value ? 'dark' : 'light');
+const chartColor = computed(() => isDark.value ? '#0A84FF' : '#007aff');
 
-// --- CHART CONFIG (Apple Style) ---
-const chartOptions: ApexOptions = {
-  chart: { type: 'area', toolbar: { show: false }, zoom: { enabled: false }, sparkline: { enabled: false } },
-  colors: ['#0A84FF'], // Apple Blue Dark Mode
-  stroke: { curve: 'smooth', width: 3 },
-  fill: { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.4, opacityTo: 0.05, stops: [0, 90, 100] } },
-  theme: { mode: 'dark' },
-  grid: { show: true, borderColor: 'rgba(255,255,255,0.05)', strokeDashArray: 4 },
-  dataLabels: { enabled: false },
-  tooltip: { theme: 'dark', x: { show: false } },
-  xaxis: { labels: { show: false }, axisBorder: { show: false }, axisTicks: { show: false } },
-  yaxis: { show: false }
-};
-const series = ref([{ name: "Processados", data: [10, 15, 12, 20, 18, 25, 22] }]);
+const chartOptions = computed<ApexOptions>(() => ({
+  chart: { 
+    type: 'area', 
+    animations: { enabled: true, easing: 'linear', dynamicAnimation: { speed: 1000 } } as any, 
+    toolbar: { show: false }, 
+    sparkline: { enabled: true },
+    background: 'transparent',
+    fontFamily: 'inherit'
+  },
+  colors: [chartColor.value],
+  stroke: { curve: 'smooth', width: 2 },
+  fill: { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.4, opacityTo: 0.0, stops: [0, 100] } },
+  theme: { mode: chartThemeMode.value as 'dark' | 'light' },
+  tooltip: { theme: chartThemeMode.value, x: { show: false }, y: { formatter: (val) => val.toFixed(0) } },
+  yaxis: { min: 0, max: 5 } 
+}));
+
+const series = ref([{ name: "Atividade", data: chartData.value }]);
 </script>
 
 <template>
@@ -164,19 +190,12 @@ const series = ref([{ name: "Processados", data: [10, 15, 12, 20, 18, 25, 22] }]
     
     <header class="macos-header">
       <div class="logo-area">
-        <!--
-        <div class="window-controls">
-          <span class="dot red"></span>
-          <span class="dot yellow"></span>
-          <span class="dot green"></span>
-        </div>
-        -->
         <span class="app-title">Velyza Core</span>
       </div>
 
       <div class="segmented-control">
         <button :class="{ active: viewMode === 'dashboard' }" @click="handleViewChange('dashboard')">
-          <Activity :size="14" /> Dashboard
+          <Activity :size="14" /> Monitor
         </button>
         <button :class="{ active: viewMode === 'predictions' }" @click="handleViewChange('predictions')">
           <FileSpreadsheet :size="14" /> Previsões
@@ -199,21 +218,38 @@ const series = ref([{ name: "Processados", data: [10, 15, 12, 20, 18, 25, 22] }]
         <Loader2 class="spinner" :size="48" />
       </div>
 
-      <div v-else class="dashboard-grid">
+      <div v-else-if="viewMode === 'dashboard'" class="dashboard-grid fade-in">
         
+        <section class="glass-card folder-section" :class="{ 'error-border': folderError }">
+          <div class="folder-left">
+            <div class="icon-box"><Folder :size="20" class="icon-blue" /></div>
+            <div class="folder-info">
+              <h3>Pasta Monitorada</h3>
+              <div v-if="folderPath" class="path-text" :title="folderPath">
+                {{ folderPath }} <CheckCircle2 v-if="!folderError" :size="12" class="text-green" />
+              </div>
+              <div v-else class="path-text placeholder">Nenhuma pasta selecionada</div>
+            </div>
+          </div>
+          <div class="folder-right">
+            <button class="btn-ios-secondary" @click="selectFolder">
+              {{ folderPath ? 'Alterar' : 'Selecionar' }}
+            </button>
+          </div>
+        </section>
+
         <section class="glass-card monitor-section">
           <div class="card-header-row">
             <div class="status-indicator">
               <div class="pulse-dot" :class="monitorStatus === 'Ativo' ? 'green' : 'red'"></div>
               <div class="status-titles">
-                <h2>Monitoramento em Tempo Real</h2>
-                <p v-if="folderPath">{{ monitorStatus }} • {{ folderPath }}</p>
-                <p v-else>Nenhuma pasta configurada</p>
+                <h2>Fluxo de Dados</h2>
+                <p>Status: {{ monitorStatus }}</p>
               </div>
             </div>
             <div class="monitor-stats">
               <span class="big-number">{{ totalFilesDetected }}</span>
-              <span class="label">Arquivos</span>
+              <span class="label">Arquivos Hoje</span>
             </div>
           </div>
           
@@ -222,61 +258,36 @@ const series = ref([{ name: "Processados", data: [10, 15, 12, 20, 18, 25, 22] }]
           </div>
         </section>
 
-        <section class="glass-card folder-section" :class="{ 'error-border': folderError }">
-          <div class="card-title">
-            <Folder :size="20" class="icon-blue" />
-            <h3>Origem dos Dados</h3>
-          </div>
-
-          <div class="folder-content">
-            <div v-if="folderPath" class="path-display" :title="folderPath">
-              <span class="path-text">{{ folderPath }}</span>
-              <CheckCircle2 v-if="!folderError" :size="16" class="text-green" />
-              <AlertTriangle v-else :size="16" class="text-red" />
-            </div>
-            <div v-else class="empty-path">
-              Selecione a pasta onde os relatórios de vendas são salvos.
-            </div>
-
-            <button class="btn-ios-secondary" @click="selectFolder">
-              {{ folderPath ? 'Alterar Local' : 'Selecionar Pasta' }}
-            </button>
-          </div>
-        </section>
-
         <section class="glass-card history-section">
-          <div class="card-title click" @click="toggleHistory">
-            <div class="flex-row">
-              <History :size="20" class="icon-purple" />
-              <h3>Histórico de Processamento</h3>
-            </div>
+          <div class="card-title">
+            <History :size="18" class="icon-purple" />
+            <h3>Últimos Processados</h3>
           </div>
 
           <div class="history-list-container custom-scroll">
             <ul v-if="history.length > 0">
               <li v-for="(file, idx) in history" :key="idx" class="history-item">
                 <div class="file-icon-box">
-                  <FileSpreadsheet :size="18" />
+                  <FileSpreadsheet :size="16" />
                 </div>
                 <div class="file-details">
-                  <span class="fname">{{ file.name }}</span>
-                  <span class="fmeta">{{ file.time }} • Processado</span>
+                  <span class="fname" :title="file.name">{{ file.name }}</span>
+                  <span class="fmeta">{{ file.time }}</span>
                 </div>
                 <div class="status-badge success">OK</div>
               </li>
             </ul>
             <div v-else class="empty-state">
-              <p>Nenhum arquivo processado nesta sessão.</p>
+              <PlayCircle :size="32" class="icon-mute" />
+              <p>Aguardando novos arquivos...</p>
             </div>
           </div>
         </section>
 
         <section class="glass-card console-section">
           <div class="terminal-header">
-            <div class="term-dots">
-              <span></span><span></span><span></span>
-            </div>
-            <span class="term-title">System Log (Python Watchdog)</span>
+            <div class="term-dots"><span></span><span></span><span></span></div>
+            <span class="term-title">System Log (Debug Mode)</span>
             <button @click="systemLogs = []" class="clear-btn">Limpar</button>
           </div>
           <div class="terminal-body custom-scroll">
@@ -284,294 +295,179 @@ const series = ref([{ name: "Processados", data: [10, 15, 12, 20, 18, 25, 22] }]
               <span class="prompt">></span> {{ log }}
             </div>
             <div v-if="systemLogs.length === 0" class="log-placeholder">
-              Aguardando output do core...
+              Aguardando logs...
             </div>
           </div>
         </section>
 
       </div>
+
+      <PredictionsView v-else-if="viewMode === 'predictions'" />
+
     </main>
   </div>
 </template>
 
 <style scoped>
-/* --- RESET & LAYOUT --- */
+/* =========================================
+   SISTEMA DE TEMAS (Mesmas vars do Settings)
+   ========================================= */
 .app-layout {
   height: 100vh;
   width: 100vw;
+  background: var(--bg-app); /* Variável Mágica */
+  color: var(--text-primary);     /* Variável Mágica */
   display: flex;
   flex-direction: column;
-  /* Fundo idêntico ao LoginView para consistência */
-  background: radial-gradient(circle at center, #1e1e2e 0%, #0d0d0d 100%);
-  color: #ffffff;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   overflow: hidden;
+  transition: background 0.3s, color 0.3s;
 }
 
-/* --- MACOS HEADER STYLE --- */
+/* HEADER */
 .macos-header {
-  height: 60px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 24px;
-  background: rgba(255, 255, 255, 0.03);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  height: 50px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border-color);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 16px;
+  backdrop-filter: blur(10px);
   z-index: 10;
 }
+.app-title { font-weight: 700; font-size: 14px; color: var(--text-primary); }
 
-.logo-area { display: flex; align-items: center; gap: 16px; }
-.window-controls { display: flex; gap: 8px; }
-.dot { width: 12px; height: 12px; border-radius: 50%; }
-.dot.red { background: #FF5F56; }
-.dot.yellow { background: #FFBD2E; }
-.dot.green { background: #27C93F; }
-
-.app-title { font-weight: 600; font-size: 14px; color: rgba(255,255,255,0.8); letter-spacing: -0.02em; }
-
-/* Segmented Control (iOS Style) */
+/* SEGMENTED CONTROL */
 .segmented-control {
-  background: rgba(0, 0, 0, 0.2);
-  padding: 4px;
-  border-radius: 10px;
+  background: var(--bg-input);
+  padding: 2px;
+  border-radius: 8px;
   display: flex;
-  gap: 4px;
 }
 .segmented-control button {
   background: transparent;
   border: none;
-  color: rgba(255, 255, 255, 0.6);
-  padding: 6px 16px;
-  border-radius: 7px;
-  font-size: 13px;
+  color: var(--text-muted);
+  padding: 4px 12px;
+  font-size: 12px;
   font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  border-radius: 6px;
   cursor: pointer;
-  transition: all 0.2s ease;
+  display: flex; align-items: center; gap: 6px;
+  transition: all 0.2s;
 }
-.segmented-control button:hover { color: white; }
 .segmented-control button.active {
-  background: rgba(255, 255, 255, 0.15);
-  color: white;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+  background: var(--bg-card); /* Botão ativo fica "solido" */
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.1);
 }
+.segmented-control button:hover:not(.active) { color: var(--text-secondary); }
 
-.user-controls { display: flex; gap: 10px; }
-.icon-btn {
-  background: rgba(255,255,255,0.05);
-  border: 1px solid rgba(255,255,255,0.1);
-  color: white;
-  width: 36px; height: 36px;
-  border-radius: 10px;
-  display: flex; align-items: center; justify-content: center;
-  cursor: pointer;
-  transition: background 0.2s;
+/* ÍCONES HEADER */
+.icon-btn { 
+  background: transparent; border: none; color: var(--text-secondary); 
+  padding: 6px; border-radius: 6px; cursor: pointer; transition: 0.2s; 
 }
-.icon-btn:hover { background: rgba(255,255,255,0.15); }
-.icon-btn.logout:hover { background: rgba(255, 69, 58, 0.2); border-color: rgba(255, 69, 58, 0.3); color: #ff453a; }
+.icon-btn:hover { background: var(--bg-input); color: var(--text-primary); }
+.icon-btn.logout:hover { color: #ff453a; background: rgba(255, 69, 58, 0.1); }
 
-/* --- GRID LAYOUT --- */
-.main-content {
-  flex: 1;
-  padding: 24px;
-  overflow: hidden;
-}
+/* MAIN LAYOUT */
+.main-content { flex: 1; position: relative; overflow: hidden; }
 
 .dashboard-grid {
   display: grid;
-  /* Grid de 3 colunas e 2 linhas */
-  grid-template-columns: 2fr 1fr; 
-  grid-template-rows: 1.5fr 1fr; 
+  grid-template-columns: 1.5fr 1fr;
+  grid-template-rows: auto 1fr 1fr;
   gap: 20px;
+  padding: 20px;
   height: 100%;
-  max-width: 1400px;
-  margin: 0 auto;
+  max-width: 1400px; margin: 0 auto;
 }
 
-/* --- GLASS CARDS (Reusable) --- */
+/* CARDS PADRÃO */
 .glass-card {
-  background: rgba(255, 255, 255, 0.04);
-  backdrop-filter: blur(30px);
-  -webkit-backdrop-filter: blur(30px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 24px; /* Arredondamento suave */
-  padding: 24px;
-  display: flex;
-  flex-direction: column;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
-  transition: transform 0.2s;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 16px;
+  padding: 20px;
+  backdrop-filter: blur(20px);
+  box-shadow: 0 4px 20px rgba(0,0,0,0.02);
+  transition: background 0.3s, border-color 0.3s;
 }
 
-.card-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 16px;
-  font-size: 14px;
-  color: rgba(255,255,255,0.7);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  font-weight: 600;
+/* PASTA */
+.folder-section { grid-column: 1 / 3; display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; }
+.folder-left { display: flex; align-items: center; gap: 16px; overflow: hidden; }
+.icon-box { 
+  width: 40px; height: 40px; 
+  background: var(--bg-input); 
+  border-radius: 10px; display: flex; align-items: center; justify-content: center; 
 }
-.card-title.click { cursor: pointer; justify-content: space-between; }
-.flex-row { display: flex; align-items: center; gap: 10px; }
+.folder-info h3 { font-size: 11px; text-transform: uppercase; color: var(--text-muted); margin-bottom: 2px; font-weight: 700; }
+.path-text { font-family: monospace; font-size: 14px; color: var(--text-primary); display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.path-text.placeholder { color: var(--text-muted); font-style: italic; }
+.btn-ios-secondary { 
+  background: var(--bg-input); color: var(--text-primary); 
+  border: 1px solid var(--border-color);
+  padding: 6px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; transition: 0.2s; 
+}
+.btn-ios-secondary:hover { border-color: var(--accent-color); color: var(--accent-color); }
 
-/* --- SECTION 1: MONITOR (Maior destaque) --- */
-.monitor-section {
-  grid-column: 1 / 2;
-  grid-row: 1 / 2;
-  position: relative;
-  overflow: hidden;
-}
-.card-header-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  z-index: 2;
-}
-.status-indicator { display: flex; gap: 16px; align-items: flex-start; }
-.pulse-dot {
-  width: 12px; height: 12px; border-radius: 50%; margin-top: 6px;
-  box-shadow: 0 0 0 0 rgba(255,255,255,0.2);
-}
-.pulse-dot.green { background: #30d158; animation: pulse-green 2s infinite; }
-.pulse-dot.red { background: #ff453a; }
-
-.status-titles h2 { margin: 0; font-size: 22px; font-weight: 700; background: linear-gradient(to right, #fff, #bbb); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-.status-titles p { margin: 4px 0 0 0; font-size: 13px; color: rgba(255,255,255,0.5); font-family: monospace; }
-
+/* MONITOR */
+.monitor-section { grid-column: 1 / 2; grid-row: 2 / 4; display: flex; flex-direction: column; }
+.card-header-row { display: flex; justify-content: space-between; margin-bottom: 20px; }
+.status-indicator { display: flex; align-items: center; gap: 12px; }
+.pulse-dot { width: 10px; height: 10px; border-radius: 50%; }
+.pulse-dot.green { background: #30d158; box-shadow: 0 0 10px #30d158; }
+.pulse-dot.red { background: #ff453a; box-shadow: 0 0 10px #ff453a; }
+.status-titles h2 { font-size: 18px; color: var(--text-primary); font-weight: 600; }
+.status-titles p { font-size: 12px; color: var(--text-muted); }
 .monitor-stats { text-align: right; }
-.big-number { display: block; font-size: 42px; font-weight: 800; line-height: 1; color: #0A84FF; }
-.monitor-stats .label { font-size: 12px; color: rgba(255,255,255,0.4); text-transform: uppercase; letter-spacing: 0.1em; }
+.big-number { font-size: 32px; font-weight: 700; color: var(--accent-color); display: block; line-height: 1; }
+.label { font-size: 10px; color: var(--text-muted); text-transform: uppercase; }
+.chart-container { flex: 1; min-height: 0; }
 
-.chart-container {
-  flex: 1;
-  margin-top: -20px; /* Sobrepor levemente */
-  margin-left: -20px; 
-  margin-right: -20px;
-  margin-bottom: -25px;
-  opacity: 0.8;
+/* HISTÓRICO */
+.history-section { grid-column: 2 / 3; grid-row: 2 / 3; display: flex; flex-direction: column; overflow: hidden; }
+.card-title { display: flex; align-items: center; gap: 10px; margin-bottom: 15px; color: var(--text-secondary); font-size: 13px; font-weight: 600; text-transform: uppercase; }
+.history-list-container { flex: 1; overflow-y: auto; padding-right: 5px; }
+.history-item { 
+  display: flex; align-items: center; gap: 12px; padding: 10px; 
+  border-radius: 8px; border-bottom: 1px solid var(--border-color); 
 }
+.history-item:last-child { border-bottom: none; }
+.file-icon-box { width: 32px; height: 32px; background: var(--bg-input); border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); }
+.file-details { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.fname { font-size: 13px; font-weight: 500; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fmeta { font-size: 11px; color: var(--text-muted); }
+.status-badge { font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 700; background: rgba(48, 209, 88, 0.1); color: #30d158; }
+.empty-state { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--text-muted); gap: 10px; font-size: 13px; }
 
-/* --- SECTION 2: FOLDER (Menor) --- */
-.folder-section {
-  grid-column: 2 / 3;
-  grid-row: 2 / 3;
-  justify-content: space-between;
-}
-.folder-section.error-border { border-color: rgba(255, 69, 58, 0.4); background: rgba(255, 69, 58, 0.05); }
+/* CONSOLE (Mantendo visual escuro "hacker" mas com bordas adaptadas) */
+.console-section { grid-column: 2 / 3; grid-row: 3 / 4; background: #0d0d0d !important; color: #30d158; font-family: 'JetBrains Mono', monospace; display: flex; flex-direction: column; padding: 0; overflow: hidden; border: 1px solid var(--border-color); }
 
-.folder-content { display: flex; flex-direction: column; gap: 15px; height: 100%; justify-content: center; }
-.path-display {
-  background: rgba(0,0,0,0.2);
-  padding: 12px;
-  border-radius: 12px;
-  display: flex; align-items: center; justify-content: space-between;
-  border: 1px solid rgba(255,255,255,0.05);
+.terminal-header { 
+  background: var(--bg-input); /* Fica cinza no light */
+  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border-color); 
 }
-.path-text { font-family: 'SF Mono', monospace; font-size: 11px; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 85%; }
-.empty-path { font-size: 13px; color: rgba(255,255,255,0.4); text-align: center; }
+.term-dots { display: flex; gap: 4px; }
+.term-dots span { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); opacity: 0.3; }
+.term-title { font-size: 11px; color: var(--text-muted); }
+.clear-btn { background: none; border: none; color: var(--accent-color); font-size: 11px; cursor: pointer; }
+.terminal-body { flex: 1; padding: 10px; overflow-y: auto; font-size: 11px; background: transparent; } 
+.log-line { margin-bottom: 4px; word-break: break-all; color: #30d158; }
+.prompt { color: #555; margin-right: 6px; }
 
-.btn-ios-secondary {
-  width: 100%;
-  padding: 12px;
-  background: rgba(255,255,255,0.1);
-  border: none;
-  color: white;
-  border-radius: 12px;
-  font-weight: 600;
-  font-size: 13px;
-  cursor: pointer;
-  transition: background 0.2s;
-}
-.btn-ios-secondary:hover { background: rgba(255,255,255,0.2); }
-
-/* --- SECTION 3: HISTORY (Lateral inteira superior) --- */
-.history-section {
-  grid-column: 2 / 3;
-  grid-row: 1 / 2;
-  display: flex;
-  flex-direction: column;
-}
-.history-list-container { flex: 1; overflow-y: auto; padding-right: 4px; }
-.history-item {
-  display: flex; align-items: center; gap: 12px;
-  padding: 12px;
-  margin-bottom: 8px;
-  background: rgba(255,255,255,0.03);
-  border-radius: 12px;
-  transition: background 0.2s;
-}
-.history-item:hover { background: rgba(255,255,255,0.06); }
-
-.file-icon-box { 
-  width: 36px; height: 36px; 
-  background: rgba(10, 132, 255, 0.15); 
-  color: #0A84FF; 
-  border-radius: 8px; 
-  display: flex; align-items: center; justify-content: center; 
-}
-.file-details { flex: 1; overflow: hidden; }
-.fname { display: block; font-size: 13px; font-weight: 500; color: #eee; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fmeta { font-size: 11px; color: rgba(255,255,255,0.4); }
-.status-badge { 
-  font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 700; text-transform: uppercase; 
-}
-.status-badge.success { background: rgba(48, 209, 88, 0.2); color: #30d158; }
-
-/* --- SECTION 4: CONSOLE (Largo embaixo) --- */
-.console-section {
-  grid-column: 1 / 2;
-  grid-row: 2 / 3;
-  background: #1e1e1e !important; /* Fundo mais escuro tipo terminal */
-  border: 1px solid rgba(255,255,255,0.08);
-  padding: 0; /* Controle total do padding interno */
-  overflow: hidden;
-}
-.terminal-header {
-  background: rgba(255,255,255,0.05);
-  padding: 8px 16px;
-  display: flex; justify-content: space-between; align-items: center;
-  border-bottom: 1px solid rgba(255,255,255,0.05);
-}
-.term-dots span { display: inline-block; width: 6px; height: 6px; background: rgba(255,255,255,0.2); border-radius: 50%; margin-right: 4px; }
-.term-title { font-family: monospace; font-size: 11px; color: rgba(255,255,255,0.4); }
-.clear-btn { background: none; border: none; color: #0A84FF; font-size: 11px; cursor: pointer; }
-
-.terminal-body {
-  padding: 12px;
-  height: 100%;
-  overflow-y: auto;
-  font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
-  font-size: 11px;
-}
-.log-line { margin-bottom: 4px; color: #eee; line-height: 1.4; word-break: break-all; }
-.prompt { color: #30d158; margin-right: 6px; }
-
-/* Scrollbar Customizada */
-.custom-scroll::-webkit-scrollbar { width: 6px; }
-.custom-scroll::-webkit-scrollbar-track { background: transparent; }
-.custom-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 3px; }
-
-/* Animations */
-@keyframes pulse-green {
-  0% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0.4); }
-  70% { box-shadow: 0 0 0 8px rgba(48, 209, 88, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0); }
-}
-
-/* Ícones coloridos */
-.icon-blue { color: #0A84FF; }
+/* UTILS */
+.custom-scroll::-webkit-scrollbar { width: 5px; }
+.custom-scroll::-webkit-scrollbar-thumb { background: var(--border-color); border-radius: 10px; }
+.icon-blue { color: var(--accent-color); }
 .icon-purple { color: #BF5AF2; }
 .text-green { color: #30d158; }
-.text-red { color: #ff453a; }
 
-/* Spinner */
-.loading-overlay { display: flex; align-items: center; justify-content: center; height: 100%; }
-.spinner { animation: spin 1s linear infinite; color: #0A84FF; }
-@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+/* LOADING */
+.loading-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg-app); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.spinner { color: var(--accent-color); animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.fade-in { animation: fadeIn 0.4s ease; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+
 </style>

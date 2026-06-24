@@ -1,0 +1,58 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissões Velyza (Corrigido e Simplificado)",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "dialog:default",
+    "store:default",
+    "fs:default",
+    
+    // Libera leitura na pasta de usuário
+    {
+      "identifier": "fs:allow-exists",
+      "allow": ["$HOME/**"]
+    },
+    {
+      "identifier": "fs:allow-read-text-file",
+      "allow": ["$HOME/**"]
+    },
+
+    // SQL
+    "sql:default",
+    "sql:allow-load",
+    "sql:allow-execute",
+    "sql:allow-select",
+
+    // --- CONFIGURAÇÃO DO SIDECAR (SIMPLIFICADA) ---
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        // REGRA 1: Permite apenas --analytics (Argumento fixo, sem Regex complicado)
+        {
+          "name": "binaries/velyza-core",
+          "sidecar": true,
+          "args": [
+            "--analytics"
+          ]
+        },
+        // REGRA 2: Permite --watch seguido de qualquer pasta
+        {
+          "name": "binaries/velyza-core",
+          "sidecar": true,
+          "args": [
+            "--watch",
+            { "validator": ".*" } 
+          ]
+        }
+      ]
+    },
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        // Repete as mesmas regras para 'spawn' (processos longos)
+        {
